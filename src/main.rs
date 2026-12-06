@@ -1,10 +1,15 @@
 use std::{
     fs::{self, write},
+    io::{self, Read, Write},
     net::TcpStream,
+    path::Path,
 };
 
 use clap::Parser;
+use imap::{Client, Session, types::Fetch};
 use rustls_connector::RustlsConnector;
+
+const DEFAULT_IMAPS_PORT: u16 = 993;
 
 #[derive(Debug, Parser)]
 struct Args {
@@ -26,109 +31,121 @@ struct Args {
     remove: bool,
 }
 
-const DEFAULT_IMAPS_PORT: u16 = 993;
+macro_rules! debug {
+    ($args:expr, $($arg:tt)*) => {
+        if $args.debug {
+            println!($($arg)*);
+        }
+    };
+}
 
 fn main() -> Result<(), String> {
     let args = Args::parse();
-    if args.debug {
-        println!("opening session on {} for {}", args.server, args.username);
-    }
-    let stream = TcpStream::connect((args.server.clone(), DEFAULT_IMAPS_PORT))
-        .map_err(|err| err.to_string())?;
-    let tls = RustlsConnector::new_with_native_certs().unwrap();
-    let tlsstream = tls
-        .connect(&args.server, stream)
-        .map_err(|err| err.to_string())?;
-    let client = imap::Client::new(tlsstream);
-    if args.debug {
-        println!("connected to {}", args.server);
-    }
-    match client.login(&args.username, &args.password) {
-        Ok(mut session) => {
-            if args.debug {
-                println!("session opened");
-            }
-            // Select the inbox
-            session
-                .select(&args.mailbox)
-                .map_err(|error| format!("failed to select {}: {error}", args.mailbox))?;
+    run(&args)
+}
 
-            fs::create_dir_all(&args.destination)
-                .map_err(|error| format!("failed to create destination dir: {error}"))?;
+fn run(args: &Args) -> Result<(), String> {
+    debug!(args, "opening session on {} for {}", args.server, args.username);
 
-            // Fetch all messages in the inbox and save them locally until the inbox
-            // is empty.
-            let mut position = 1;
-            loop {
-                let messages = session.fetch(position.to_string(), "RFC822");
-                if let Some(m) = messages.iter().next() {
-                    match m.first() {
-                        Some(message) => {
-                            // Found a new message
-                            if args.debug {
-                                println!("found message at position: {position}");
-                            }
+    let client = connect(args)?;
+    debug!(args, "connected to {}", args.server);
 
-                            // Save the message in the destination directory
-                            match message.body() {
-                                Some(body) => match str::from_utf8(body) {
-                                    Ok(body) => {
-                                        // Save message
-                                        if let Err(error) = write(
-                                            format!("{}/{position}.eml", args.destination),
-                                            body,
-                                        ) {
-                                            eprintln!("{error}");
-                                        } else if args.remove {
-                                            // Mark message as deleted
-                                            if let Err(error) = session
-                                                .store(position.to_string(), "+FLAGS (\\Deleted)")
-                                            {
-                                                eprintln!(
-                                                    "failed to mark message at posistin {position} as deleted: {error}"
-                                                );
-                                            }
-                                        }
-                                    }
-                                    Err(error) => eprintln!(
-                                        "couldn't parse body for message at position {position}: {error}"
-                                    ),
-                                },
-                                None => {
-                                    eprintln!("no body found for message at position: {position}")
-                                }
-                            }
+    let mut session = client
+        .login(&args.username, &args.password)
+        .map_err(|(error, _client)| format!("failed to open session: {error:?}"))?;
+    debug!(args, "session opened");
 
-                            if let Some(limit) = args.limit
-                                && position == limit
-                            {
-                                break;
-                            }
+    session
+        .select(&args.mailbox)
+        .map_err(|error| format!("failed to select {}: {error}", args.mailbox))?;
 
-                            position += 1;
-                        }
-                        None => {
-                            if args.debug {
-                                println!("no message in fetched content");
-                            }
-                        }
-                    }
-                } else {
-                    if args.debug {
-                        println!("no more messages");
-                    }
-                    break;
-                };
-            }
+    fs::create_dir_all(&args.destination)
+        .map_err(|error| format!("failed to create destination dir: {error}"))?;
 
-            if args.remove {
-                session
-                    .expunge()
-                    .map_err(|error| format!("failed to expunge mailbox: {error}"))?;
-            }
-        }
-        Err(error) => eprintln!("failed to open session: {error:?}"),
+    download_messages(&mut session, args);
+
+    if args.remove {
+        session
+            .expunge()
+            .map_err(|error| format!("failed to expunge mailbox: {error}"))?;
     }
 
     Ok(())
+}
+
+fn connect(args: &Args) -> Result<Client<impl Read + Write>, String> {
+    let stream = TcpStream::connect((args.server.as_str(), DEFAULT_IMAPS_PORT))
+        .map_err(|err| err.to_string())?;
+    let tls = RustlsConnector::new_with_native_certs().map_err(|err| err.to_string())?;
+    let tls_stream = tls
+        .connect(&args.server, stream)
+        .map_err(|err| err.to_string())?;
+    Ok(Client::new(tls_stream))
+}
+
+fn download_messages<T: Read + Write>(session: &mut Session<T>, args: &Args) {
+    let mut position: u64 = 1;
+
+    loop {
+        let fetches = match session.fetch(position.to_string(), "RFC822") {
+            Ok(fetches) => fetches,
+            Err(error) => {
+                eprintln!("failed to fetch message at position {position}: {error}");
+                break;
+            }
+        };
+
+        let Some(message) = fetches.first() else {
+            debug!(args, "no more messages");
+            break;
+        };
+
+        debug!(args, "found message at position: {position}");
+        process_message(session, args, position, message);
+
+        if args.limit == Some(position) {
+            break;
+        }
+        position += 1;
+    }
+}
+
+fn process_message<T: Read + Write>(
+    session: &mut Session<T>,
+    args: &Args,
+    position: u64,
+    message: &Fetch,
+) {
+    let Some(body) = message.body() else {
+        eprintln!("no body found for message at position: {position}");
+        return;
+    };
+
+    match std::str::from_utf8(body) {
+        Ok(body) => match save_message(&args.destination, position, body) {
+            Ok(()) => {
+                if args.remove {
+                    mark_as_deleted(session, position);
+                }
+            }
+            Err(error) => eprintln!("{error}"),
+        },
+        Err(error) => {
+            eprintln!(
+                "couldn't parse body for message at position {position} (deleting anyway): {error}"
+            );
+            mark_as_deleted(session, position);
+        }
+    }
+}
+
+fn save_message(destination: &str, position: u64, body: &str) -> io::Result<()> {
+    let path = Path::new(destination).join(format!("{position}.eml"));
+    write(path, body)
+}
+
+fn mark_as_deleted<T: Read + Write>(session: &mut Session<T>, position: u64) {
+    if let Err(error) = session.store(position.to_string(), "+FLAGS (\\Deleted)") {
+        eprintln!("failed to mark message at position {position} as deleted: {error}");
+    }
 }
